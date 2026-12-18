@@ -19,6 +19,13 @@
   .speed { text-align:center; padding:24px 12px 20px; }
   .speed-number { font-size:clamp(40px,11vw,66px); font-weight:650; letter-spacing:-.045em; line-height:1.1; margin:10px 0 3px; overflow-wrap:anywhere; }
   .unit { color:var(--muted); font-size:14px; }
+  .speed-secondary { color:var(--muted); font-size:12px; margin-top:5px; font-variant-numeric:tabular-nums; }
+  .recovery-report { position:fixed; z-index:1000; top:calc(10px + env(safe-area-inset-top)); left:50%; transform:translateX(-50%); width:min(520px,calc(100% - 24px)); padding:14px 16px; border:1px solid #34506d; border-radius:14px; background:rgba(13,27,45,.97); box-shadow:0 12px 36px rgba(0,0,0,.38); }
+  .recovery-report[hidden] { display:none; }
+  .recovery-head { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  .recovery-title { color:#a5ddff; font-size:12px; font-weight:700; letter-spacing:.1em; text-transform:uppercase; }
+  .recovery-close { border:0; background:transparent; color:var(--muted); font-size:22px; line-height:1; padding:0 2px; cursor:pointer; }
+  .recovery-details { color:var(--text); font-size:12px; line-height:1.6; margin-top:7px; }
   .tap { display:block; width:min(350px,100%); min-height:76px; margin:20px auto 0; border:0; border-radius:999px; padding:20px 22px; color:#07111f; background:linear-gradient(135deg,#a5ddff,#5db7f4); font-size:18px; font-weight:700; box-shadow:0 7px 24px rgba(83,174,239,.22); cursor:pointer; -webkit-tap-highlight-color:transparent; touch-action:none; user-select:none; -webkit-user-select:none; }
   .tap:active { transform:scale(.985); }
   .tap small { display:block; font-size:11px; font-weight:500; opacity:.72; margin-top:4px; }
@@ -52,6 +59,10 @@
 </style>
 </head>
 <body>
+<div class="recovery-report" id="recoveryReport" role="status" aria-live="polite" hidden>
+  <div class="recovery-head"><span class="recovery-title">Voyage Recovery Report</span><button class="recovery-close" id="recoveryClose" aria-label="Dismiss recovery report">×</button></div>
+  <div class="recovery-details" id="recoveryDetails"></div>
+</div>
 <main>
   <header>
     <div class="eyebrow">A journey beyond Earth</div>
@@ -63,6 +74,7 @@
     <div class="label">Current spacecraft speed</div>
     <div class="speed-number" id="speed">0</div>
     <div class="unit">km/h</div>
+    <div class="speed-secondary" id="speedKms">0.000 km/s</div>
     <button class="tap" id="tapButton">ACCELERATE <small>+1 km/h per finger · up to 5 at once</small></button>
     <div class="multi-status" id="multiStatus" aria-live="polite">Multi-touch ready · 0/5 fingers active</div>
     <div id="saveStatus" aria-live="polite">Save ready</div>
@@ -113,9 +125,9 @@
 <script>
 (() => {
   "use strict";
-  // Separate storage namespace: this test build cannot overwrite the live game's save.
-  // Keep the original live-game storage key so existing progress loads automatically.
+  // LIVE BUILD: retains compatibility with the existing Space Voyage save.
   const KEY = "spaceVoyageStandalone_v1";
+  const BACKUP_KEY = KEY + "_backup";
   const milestones = [
     { name:"The Moon", km:384400 },
     { name:"Mars", km:225000000 },
@@ -194,41 +206,98 @@
     return formatNumber(hours * 60, 2) + " minutes";
   }
   function save(showStatus=true) {
-    state.updatedAt = Date.now();
+    // state.updatedAt is advanced by advanceTo(); do not move it before a
+    // successful write, otherwise a failed write could lose recoverable time.
+    const snapshot = JSON.stringify(state);
     try {
-      localStorage.setItem(KEY, JSON.stringify(state));
+      localStorage.setItem(KEY, snapshot);
+      try { localStorage.setItem(BACKUP_KEY, snapshot); } catch (_) {}
       if (showStatus) $("saveStatus").textContent = "Saved on this device";
+      return true;
     } catch (e) {
       $("saveStatus").textContent = "Browser storage unavailable — export a backup";
+      return false;
     }
   }
+
   function advanceTo(now) {
-    const elapsedMs = Math.max(0, now - state.updatedAt);
+    const safeNow = Math.max(Number.isFinite(now) ? now : Date.now(), state.updatedAt || 0);
+    const elapsedMs = Math.max(0, safeNow - state.updatedAt);
     if (elapsedMs > 0 && state.speed > 0) {
       state.distance += state.speed * (elapsedMs / 3600000);
     }
-    state.updatedAt = now;
+    state.updatedAt = safeNow;
+    return elapsedMs;
   }
-  function load() {
+
+  function readSave(key) {
     try {
-      const raw = localStorage.getItem(KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        state.speed = safeNumber(parsed.speed);
-        state.distance = safeNumber(parsed.distance);
-        state.taps = Math.floor(safeNumber(parsed.taps));
-        const savedAt = safeNumber(parsed.updatedAt, Date.now());
-        state.updatedAt = savedAt || Date.now();
-        advanceTo(Date.now());
-        save(false);
-        $("saveStatus").textContent = "Voyage restored";
-      }
-    } catch (e) {
-      $("saveStatus").textContent = "Could not read saved voyage";
+      const raw = localStorage.getItem(key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !Number.isFinite(parsed.speed) ||
+          !Number.isFinite(parsed.distance) || !Number.isFinite(parsed.taps)) return null;
+      return {
+        speed:safeNumber(parsed.speed),
+        distance:safeNumber(parsed.distance),
+        taps:Math.floor(safeNumber(parsed.taps)),
+        updatedAt:safeNumber(parsed.updatedAt, Date.now()) || Date.now()
+      };
+    } catch (_) {
+      return null;
     }
   }
+
+  let recoveryTimer = null;
+  function formatAwayDuration(ms) {
+    const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+    if (totalSeconds < 60) return totalSeconds + " seconds";
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    if (minutes < 60) return minutes + " min " + seconds + " sec";
+    const hours = Math.floor(minutes / 60);
+    const remainingMinutes = minutes % 60;
+    if (hours < 24) return hours + " hr " + remainingMinutes + " min";
+    const days = Math.floor(hours / 24);
+    const remainingHours = hours % 24;
+    return days + " days " + remainingHours + " hr";
+  }
+
+  function showRecoveryReport(elapsedMs, recoveredDistance) {
+    if (elapsedMs < 5000) return;
+    $("recoveryDetails").textContent =
+      "Time away: " + formatAwayDuration(elapsedMs) +
+      " · Distance recovered: " + formatDistance(recoveredDistance);
+    const report = $("recoveryReport");
+    report.hidden = false;
+    if (recoveryTimer) clearTimeout(recoveryTimer);
+    recoveryTimer = setTimeout(() => { report.hidden = true; }, 9000);
+  }
+
+  function recoverElapsedTime() {
+    const before = state.distance;
+    const elapsedMs = advanceTo(Date.now());
+    const recovered = Math.max(0, state.distance - before);
+    if (elapsedMs >= 5000) showRecoveryReport(elapsedMs, recovered);
+    return elapsedMs;
+  }
+
+  function load() {
+    const primary = readSave(KEY);
+    const backup = readSave(BACKUP_KEY);
+    const saved = [primary, backup].filter(Boolean)
+      .sort((a,b) => b.updatedAt - a.updatedAt)[0];
+    if (saved) {
+      state = saved;
+      recoverElapsedTime();
+      save(false);
+      $("saveStatus").textContent = "Voyage restored";
+    }
+  }
+
   function render() {
     $("speed").textContent = formatNumber(state.speed, 0);
+    $("speedKms").textContent = (state.speed / 3600).toFixed(3) + " km/s";
     $("distance").textContent = formatDistance(state.distance);
     $("auValue").textContent = (state.distance / AU_KM).toFixed(5) + " AU";
     $("signalDelay").textContent = formatSignalDelay(state.distance);
@@ -259,12 +328,10 @@
     }).join("");
   }
   function frame(now) {
-    const elapsed = Math.max(0, now - lastFrame);
-    lastFrame = now;
-    if (elapsed > 0 && state.speed > 0) {
-      state.distance += state.speed * (elapsed / 3600000);
-    }
-    if (now - lastSave > 1000) {
+    // Use one clock (Date.now) for active and offline progress. This avoids
+    // mixing performance.now() frame deltas with persisted wall-clock time.
+    advanceTo(Date.now());
+    if (now - lastSave >= 500) {
       save(false);
       lastSave = now;
     }
@@ -276,6 +343,7 @@
     $("multiStatus").textContent = `Multi-touch ready · ${activePointers.size}/${MAX_SIMULTANEOUS_TOUCHES} fingers active`;
   }
   function registerTap() {
+    advanceTo(Date.now());
     state.speed += 1;
     state.taps += 1;
     save();
@@ -357,7 +425,7 @@
       advanceTo(Date.now());
       save(false);
     } else {
-      advanceTo(Date.now());
+      recoverElapsedTime();
       lastFrame = performance.now();
       save(false);
       render();
@@ -368,7 +436,13 @@
     save(false);
   });
 
+  $("recoveryClose").addEventListener("click", () => {
+    $("recoveryReport").hidden = true;
+    if (recoveryTimer) clearTimeout(recoveryTimer);
+  });
+
   load();
+  lastSave = performance.now();
   render();
   requestAnimationFrame(frame);
 })();
